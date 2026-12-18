@@ -2,6 +2,7 @@
 library;
 
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -51,21 +52,43 @@ void _collectGarbage() {
   _garbage.clear();
 }
 
-/// Native heap growth over [iterations] runs of [body], after a warm-up run and a collection on each side.
-int _heapGrowth(int iterations, void Function() body) {
-  body();
+int _settledHeapBytes() {
   _collectGarbage();
-  final int before = _heapBytesInUse();
-  for (var i = 0; i < iterations; i++) {
-    body();
+  var previous = _heapBytesInUse();
+  var stableReads = 0;
+  for (var i = 0; i < 200 && stableReads < 3; i++) {
+    sleep(const Duration(milliseconds: 10));
+    final int current = _heapBytesInUse();
+    stableReads = current == previous ? stableReads + 1 : 0;
+    previous = current;
   }
-  _collectGarbage();
-  return _heapBytesInUse() - before;
+  return previous;
+}
+
+/// Native heap growth per run of [body], as the Theil-Sen slope of the settled heap size over several windows.
+/// Finalizers and the VM's GC threads move chunks in and out of the heap asynchronously; such swings do not
+/// accumulate across windows, whereas a real leak raises every window.
+int _leakPerIteration(void Function() body) {
+  body();
+  body();
+  final heap = <int>[_settledHeapBytes()];
+  for (var w = 0; w < _windows; w++) {
+    for (var i = 0; i < _iterations; i++) {
+      body();
+    }
+    heap.add(_settledHeapBytes());
+  }
+  final slopes = <int>[
+    for (var i = 0; i < heap.length; i++)
+      for (var j = i + 1; j < heap.length; j++) (heap[j] - heap[i]) ~/ ((j - i) * _iterations),
+  ]..sort();
+  return slopes[slopes.length ~/ 2];
 }
 
 const _size = 256;
-const _iterations = 24;
-const _maxGrowth = 512 << 10;
+const _iterations = 8;
+const _windows = 5;
+const _maxLeakPerIteration = 16 << 10;
 
 final Uint8List _noise = () {
   final random = Random(42);
@@ -92,22 +115,22 @@ void main() {
   test('the output of a single encode is large enough for leaks to stand out', () {
     final WebPData out = _encode(frames: 1);
     try {
-      expect(out.size * _iterations, greaterThan(_maxGrowth * 2));
+      expect(out.size, greaterThan(_maxLeakPerIteration * 2));
     } finally {
       out.free();
     }
   });
 
   test('WebPAnimEncoder.assemble output is released by free()', () {
-    expect(_heapGrowth(_iterations, () => _encode().free()), lessThan(_maxGrowth));
+    expect(_leakPerIteration(() => _encode().free()), lessThan(_maxLeakPerIteration));
   });
 
   test('WebPAnimEncoder.assemble output is released when unreachable', () {
-    expect(_heapGrowth(_iterations, _encode), lessThan(_maxGrowth));
+    expect(_leakPerIteration(_encode), lessThan(_maxLeakPerIteration));
   });
 
   test('WebPMuxer.assemble and wrapSingleFrameAsAnimated outputs are released when unreachable', () {
-    final growth = _heapGrowth(_iterations, () {
+    final growth = _leakPerIteration(() {
       final WebPData frame = _encode(frames: 1);
       wrapSingleFrameAsAnimated(frame);
       final mux = WebPMuxer();
@@ -115,14 +138,14 @@ void main() {
       mux.assemble();
       mux.free();
     });
-    expect(growth, lessThan(_maxGrowth));
+    expect(growth, lessThan(_maxLeakPerIteration));
   });
 
   test('a failing addFrames releases the picture buffers', () {
-    final growth = _heapGrowth(_iterations, () {
+    final growth = _leakPerIteration(() {
       expect(() => _encode(config: WebPConfig()..method = 99), throwsA(isA<LibWebPException>()));
     });
-    expect(growth, lessThan(_maxGrowth));
+    expect(growth, lessThan(_maxLeakPerIteration));
   });
 
   test('a failing WebPFrame.encode releases the picture buffers', () {
@@ -130,17 +153,17 @@ void main() {
     final image = WebPImage(Uint8List.fromList(source.asTypedList));
     source.free();
     final WebPFrame frame = image.frames.first;
-    final growth = _heapGrowth(_iterations, () {
+    final growth = _leakPerIteration(() {
       expect(() => frame.encode(quality: 200), throwsA(isA<LibWebPException>()));
     });
-    expect(growth, lessThan(_maxGrowth));
+    expect(growth, lessThan(_maxLeakPerIteration));
   });
 
   test('resizeWebp releases everything it allocates', () {
     final WebPData source = _encode();
     final Uint8List bytes = Uint8List.fromList(source.asTypedList);
     source.free();
-    expect(_heapGrowth(_iterations, () => resizeWebp(bytes, (width: _size, height: _size))), lessThan(_maxGrowth));
+    expect(_leakPerIteration(() => resizeWebp(bytes, (width: _size, height: _size))), lessThan(_maxLeakPerIteration));
   });
 
   test('a view of an unreachable WebPData stays valid', () {
