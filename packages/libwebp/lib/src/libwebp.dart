@@ -35,6 +35,33 @@ enum OperatingSystem {
   }
 }
 
+const _macosReleaseDir = 'build/macos/Build/Products/Release';
+
+/// Opens the libwebp build produced by `flutter build macos` when running under `flutter test`.
+///
+/// Tries the CocoaPods layout first, then the Swift Package Manager one, whose dynamic framework links against a
+/// sibling `FlutterFramework*_PackageProduct` framework that has to be loaded before it.
+DynamicLibrary _openMacosTestLib() {
+  const cocoapods = '$_macosReleaseDir/libwebp/libwebp.framework/libwebp';
+  if (File(cocoapods).existsSync()) {
+    return DynamicLibrary.open(cocoapods);
+  }
+
+  const spmDir = '$_macosReleaseDir/PackageFrameworks';
+  const spmLib = '$spmDir/libwebp-flutter-libs.framework/libwebp-flutter-libs';
+  if (File(spmLib).existsSync()) {
+    for (final entity in Directory(spmDir).listSync().whereType<Directory>()) {
+      final name = entity.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
+      if (name.startsWith('FlutterFramework') && name.endsWith('.framework')) {
+        DynamicLibrary.open('${entity.path}/${name.substring(0, name.length - '.framework'.length)}');
+      }
+    }
+    return DynamicLibrary.open(spmLib);
+  }
+
+  throw StateError('No macOS libwebp build found under $_macosReleaseDir. Run `flutter build macos` first.');
+}
+
 DynamicLibrary _openLib() {
   switch (OperatingSystem.current) {
     case OperatingSystem.android:
@@ -46,12 +73,8 @@ DynamicLibrary _openLib() {
       // and SPM (libwebp symbols statically linked into the Runner binary).
       return DynamicLibrary.process();
     case OperatingSystem.macos:
-      const libName = 'libwebp';
-
       if (isTest) {
-        return DynamicLibrary.open(
-          'build/macos/Build/Products/Release/$libName/$libName.framework/libwebp',
-        );
+        return _openMacosTestLib();
       }
 
       // Works for both CocoaPods (libwebp.framework loaded at startup into the
