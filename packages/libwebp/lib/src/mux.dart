@@ -13,8 +13,8 @@ class WebPMuxer implements Finalizable {
   final Pointer<bindings.WebPMux> _mux;
   bool _disposed = false;
 
-  // The mux reads frames pushed without copyData straight from their memory until it is deleted.
-  final List<WebPMuxFrameInfo> _borrowedFrames = [];
+  // The mux reads the bitstreams of frames pushed without copyData until it is deleted.
+  final List<WebPData> _borrowedBitstreams = [];
 
   factory WebPMuxer() {
     final Pointer<bindings.WebPMux> mux = libwebp.WebPNewInternal(bindings.WEBP_MUX_ABI_VERSION);
@@ -30,12 +30,17 @@ class WebPMuxer implements Finalizable {
 
   WebPMuxer._(this._mux);
 
+  /// Adds [data] as the next frame. Without [copyData] the mux reads the frame's bitstream until this muxer is freed,
+  /// so that bitstream must not be freed before then.
   void pushFrame(
     WebPMuxFrameInfo data, {
     bool copyData = false,
   }) {
     if (_disposed) {
       throw StateError('WebPMuxer already disposed.');
+    }
+    if (data._disposed) {
+      throw StateError('WebPMuxFrameInfo already disposed.');
     }
     final int result = libwebp.WebPMuxPushFrame(
       _mux,
@@ -46,7 +51,7 @@ class WebPMuxer implements Finalizable {
       throw LibWebPException('Failed to push frame to WebPMux: $result');
     }
     if (!copyData) {
-      _borrowedFrames.add(data);
+      _borrowedBitstreams.add(data._bitstream!);
     }
   }
 
@@ -129,7 +134,7 @@ class WebPMuxer implements Finalizable {
     }
     muxFinalizer.detach(this);
     libwebp.WebPMuxDelete(_mux);
-    _borrowedFrames.clear();
+    _borrowedBitstreams.clear();
     _disposed = true;
   }
 }
@@ -138,8 +143,6 @@ final class WebPMuxFrameInfo implements Finalizable {
   @internal
   final Pointer<bindings.WebPMuxFrameInfo> ptr;
   bool _disposed = false;
-  // Keeps the bitstream's buffer alive while ptr points into it.
-  // ignore: unused_field
   WebPData? _bitstream;
 
   WebPMuxFrameInfo._() : ptr = calloc<bindings.WebPMuxFrameInfo>() {

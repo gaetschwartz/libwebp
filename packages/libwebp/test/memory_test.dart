@@ -164,7 +164,9 @@ void main() {
     () {
       final WebPData source = _encode(frames: 1);
       expected = Uint8List.fromList(source.asTypedList);
-      mux.pushFrame(WebPMuxFrameInfo.fromBitstream(bitstream: source));
+      final info = WebPMuxFrameInfo.fromBitstream(bitstream: source);
+      mux.pushFrame(info);
+      info.free();
     }();
     _collectGarbage();
     final List<Pointer<Uint8>> reuse = [for (var i = 0; i < 256; i++) malloc<Uint8>(expected.length)];
