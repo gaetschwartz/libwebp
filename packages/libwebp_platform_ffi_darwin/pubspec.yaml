@@ -2,6 +2,7 @@ name: libwebp_platform_ffi_darwin
 description: "A new Flutter FFI plugin project."
 version: 0.0.2
 homepage: none
+publish_to: none
 
 environment:
   sdk: ^3.7.2
