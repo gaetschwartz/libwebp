@@ -23,7 +23,7 @@ class FfiByteData implements Finalizable {
       size: size,
     );
 
-    callocFinalizer.attach(wrapper, ptr.cast(), detach: wrapper);
+    callocFinalizer.attach(wrapper, ptr.cast(), detach: wrapper, externalSize: size);
 
     return wrapper;
   }
@@ -73,7 +73,10 @@ int check(
   Pointer<bindings.WebPAnimEncoder>? encoder,
 }) {
   if (res != 1) {
-    final Vp8StatusCodeException? picErrorCode = pic != null ? Vp8StatusCodeException.of(pic, message) : null;
+    final Vp8StatusCodeException? picErrorCode =
+        pic != null && pic.ref.error_code != bindings.WebPEncodingError.VP8_ENC_OK
+            ? Vp8StatusCodeException.of(pic, message)
+            : null;
     if (picErrorCode != null) {
       throw picErrorCode;
     }

@@ -1,11 +1,9 @@
 import 'dart:ffi';
 import 'dart:typed_data';
 
-import 'package:ffi/ffi.dart';
+import 'package:libwebp/libwebp.dart';
 import 'package:libwebp/src/libwebp_generated_bindings.dart' as bindings;
 import 'package:libwebp/src/libwebp_generated_bindings.dart' as libwebp;
-import 'package:libwebp/src/utils.dart';
-import 'package:logging/logging.dart';
 
 final Pointer<NativeFunction<bindings.NativeWebPMemoryWrite>> webPMemoryWritePtr = bindings.addresses.WebPMemoryWrite;
 
@@ -81,123 +79,37 @@ class LibWebPFrameworkMissing extends LibWebPFrameworkInfo implements Exception 
   }
 }
 
-({int width, int height}) getWebpDimensions(FfiByteData data) {
-  return using((a) {
-    final ({Pointer<Int> height, Pointer<Int> width}) curr = (width: a<Int>(), height: a<Int>());
-    final int res = libwebp.WebPGetInfo(data.ptr, data.size, curr.width, curr.height);
-    if (res == 0) {
-      throw LibWebPException('Failed to get WebP info.');
-    }
-    return (width: curr.width.value, height: curr.height.value);
-  });
-}
-
-enum BoxFit { fill, contain }
-
-Uint8List resizeWebp(Uint8List input, ({int width, int height}) targetDimensions, {BoxFit fit = BoxFit.fill}) =>
-    using((alloc) {
-      final data = FfiByteData.fromTypedList(input);
-      final ({int height, int width}) curr = getWebpDimensions(data);
-
-      final Uint8List outData = _resizeWebp(alloc, curr, targetDimensions, data, fit: fit);
-
-      return outData;
-    });
-
-Uint8List _resizeWebp(
-  Arena alloc,
-  ({int height, int width}) curr,
-  ({int height, int width}) targetDimensions,
-  FfiByteData data, {
-  BoxFit fit = BoxFit.fill,
+/// Re-encodes [input] (still or animated) at [targetDimensions].
+Uint8List resizeWebp(
+  Uint8List input,
+  ({int width, int height}) targetDimensions, {
+  ResizeMode resizeMode = ResizeMode.stretch,
 }) {
-  final log = Logger('resizeWebp');
-  final Pointer<bindings.WebPAnimEncoder> encoder = libwebp.WebPAnimEncoderNewInternal(
-    targetDimensions.width,
-    targetDimensions.height,
-    nullptr,
-    bindings.WEBP_MUX_ABI_VERSION,
-  );
-
-  final Pointer<bindings.WebPConfig> cfg = alloc<bindings.WebPConfig>();
-  check(
-    libwebp.WebPConfigInitInternal(cfg, bindings.WebPPreset.WEBP_PRESET_DEFAULT, 75, bindings.WEBP_ENCODER_ABI_VERSION),
-    'Failed to init WebPConfig.',
-  );
-  cfg.ref.thread_level = 1;
-
-  final Pointer<bindings.WebPAnimDecoder> animDecoder = _animDecoder(alloc, data);
-  final Pointer<bindings.WebPAnimInfo> info = alloc<bindings.WebPAnimInfo>();
-  check(libwebp.WebPAnimDecoderGetInfo(animDecoder, info), 'Failed to get info.');
-  log.fine('''
-Rescaling WebP:
-    canvas_width: ${info.ref.canvas_width}
-    canvas_height: ${info.ref.canvas_height}
-    loop_count: ${info.ref.loop_count}
-    bgcolor: ${info.ref.bgcolor}
-    frame_count: ${info.ref.frame_count}
-  ''');
-
-  final Pointer<Int> timestamp = alloc<Int>();
-  final Pointer<Pointer<Uint8>> buf = alloc<Pointer<Uint8>>();
-  for (var i = 0; i < info.ref.frame_count; i++) {
-    // print('frame $i');
-    check(libwebp.WebPAnimDecoderGetNext(animDecoder, buf, timestamp), 'Failed to get next frame.');
-
-    final Pointer<bindings.WebPPicture> frame = alloc<bindings.WebPPicture>();
-    check(libwebp.WebPPictureInitInternal(frame, bindings.WEBP_ENCODER_ABI_VERSION), 'Failed to init WebPPicture.');
-    frame.ref.use_argb = 1; // use ARGB
-    frame.ref.width = curr.width;
-    frame.ref.height = curr.height;
-    check(libwebp.WebPPictureAlloc(frame), 'Failed to allocate WebPPicture.');
-    check(libwebp.WebPPictureImportRGBA(frame, buf.value, curr.width * 4), 'Failed to import frame $i to WebPPicture.');
-
-    check(
-      libwebp.WebPPictureRescale(frame, targetDimensions.width, targetDimensions.height),
-      'Failed to rescale frame $i.',
+  final image = WebPImage(input);
+  try {
+    final encoder = WebPAnimEncoder(
+      width: targetDimensions.width,
+      height: targetDimensions.height,
+      config: WebPConfig()..threadLevel = 1,
+      resizeMode: resizeMode,
     );
-
-    final int added = libwebp.WebPAnimEncoderAdd(encoder, frame, timestamp.value, cfg);
-    if (added == 0) {
-      final str = libwebp.WebPAnimEncoderGetError(encoder) as Pointer<Utf8>;
-      throw LibWebPException(
-        'Failed to add frame $i to encoder. (${Vp8StatusCode.fromInt(frame.ref.error_code)}, ${str.toDartString()})',
-      );
+    try {
+      final List<Duration> durations = image.timings.value;
+      // A still image has a single zero-length frame, which the encoder would skip.
+      final WebPAnimationTiming timings = durations.length == 1 && durations.single == Duration.zero
+          ? const ListWebPAnimationTiming([Duration(milliseconds: 100)])
+          : image.timings;
+      encoder.add(image, timings);
+      final WebPData out = encoder.assemble();
+      try {
+        return Uint8List.fromList(out.asTypedList);
+      } finally {
+        out.free();
+      }
+    } finally {
+      encoder.free();
     }
-
-    libwebp.WebPPictureFree(frame);
+  } finally {
+    image.free();
   }
-  final int added = libwebp.WebPAnimEncoderAdd(encoder, nullptr, timestamp.value, nullptr);
-  if (added == 0) {
-    throw LibWebPException('Failed to add frame null frame to encoder.');
-  }
-
-  final Pointer<bindings.WebPData> out = alloc<bindings.WebPData>();
-  final int size = libwebp.WebPAnimEncoderAssemble(encoder, out);
-  if (size == 0) {
-    throw LibWebPException('Failed to assemble WebP.');
-  }
-
-  final uint8list = Uint8List.fromList(out.ref.bytes.asTypedList(out.ref.size));
-
-  libwebp.WebPAnimDecoderDelete(animDecoder);
-  libwebp.WebPAnimEncoderDelete(encoder);
-
-  return uint8list;
-}
-
-Pointer<bindings.WebPAnimDecoder> _animDecoder(Allocator a, FfiByteData data) {
-  final Pointer<bindings.WebPData> webpData = a<bindings.WebPData>();
-  webpData.ref.bytes = data.ptr;
-  webpData.ref.size = data.size;
-
-  final Pointer<bindings.WebPAnimDecoderOptions> opt = a<bindings.WebPAnimDecoderOptions>();
-  libwebp.WebPAnimDecoderOptionsInitInternal(opt, bindings.WEBP_DEMUX_ABI_VERSION);
-  opt.ref.color_mode = bindings.WEBP_CSP_MODE.MODE_RGBA;
-
-  final Pointer<bindings.WebPAnimDecoder> decoder = checkAlloc(
-    libwebp.WebPAnimDecoderNewInternal(webpData, opt, bindings.WEBP_DEMUX_ABI_VERSION),
-  );
-
-  return decoder;
 }

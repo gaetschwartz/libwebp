@@ -14,13 +14,11 @@ import 'package:meta/meta.dart';
 typedef WebPEncoderFinalizable = ({Arena arena, Pointer<bindings.WebPAnimEncoder> encoder});
 
 enum ResizeMode {
-  /// Resize the image to fit within the specified dimensions while maintaining
-  /// the original aspect ratio. The image may be shorter or narrower than
-  /// specified.
+  /// Scale each frame, preserving its aspect ratio, to the largest size that fits inside the encoder's canvas, centred
+  /// on a transparent background.
   fit,
 
-  /// Resize the image to fit within the specified dimensions while maintaining
-  /// the original aspect ratio. The image may be larger than specified.
+  /// Scale each frame to exactly the encoder's canvas size, ignoring its aspect ratio.
   stretch,
 }
 
@@ -88,111 +86,101 @@ class WebPAnimEncoder implements Finalizable {
   }
 
   void add(WebPImage image, WebPAnimationTiming timings) {
+    log('Adding image with ${image.info.frameCount} frames');
+
+    final List<Duration> timingsList = timings.frames.toList(growable: false);
+    var index = 0;
+    addFrames(
+      image.frames.map((f) => (rgba: f.rgba, w: f.width, h: f.height, duration: timingsList[index++])),
+    );
+  }
+
+  /// Encode a sequence of in-memory RGBA frames. Same contract as [add] but without a [WebPImage] source, so the caller
+  /// can apply arbitrary per-frame transforms in Dart before encoding.
+  void addFrames(Iterable<WebPRawFrame> frames) {
     if (_disposed) {
       throw StateError('WebPAnimEncoder has been disposed.');
     }
-
-    final WebPAnimInfo info = image.info;
-
-    log('Adding image with ${info.frameCount} frames');
-
-    final int frameBase = _frame;
-
-    // Materialize timings once so every frame's duration lookup inside
-    // the hot loop is a plain list index instead of walking a
-    // `MappedWebPAnimationTiming` transformer chain per frame.
-    final List<Duration> timingsList = timings.frames.toList(growable: false);
-
-    // Pick the right buffer layout up front: lossless/ARGB for lossless
-    // output, YUV for lossy. Previously hardcoded `use_argb = 0` forced
-    // libwebp to do an extra YUV→ARGB conversion inside
-    // `WebPAnimEncoderAdd` whenever we were writing a lossless frame
-    // (see src/mux/anim_encode.c), which also costs "small quality".
     final int useArgb = (config?.lossless ?? 0) == 1 ? 1 : 0;
 
     using((a) {
       final Pointer<bindings.WebPPicture> pic = a<bindings.WebPPicture>();
       check(
-        libwebp.WebPPictureInitInternal(
-          pic,
-          bindings.WEBP_ENCODER_ABI_VERSION,
-        ),
+        libwebp.WebPPictureInitInternal(pic, bindings.WEBP_ENCODER_ABI_VERSION),
         'Failed to init WebPPicture.',
       );
       pic.ref.use_argb = useArgb;
 
-      final (int, int) wh = switch (resizeMode) {
-        ResizeMode.fit => width > height
-            ? (width, (height * info.canvasHeight) ~/ info.canvasWidth)
-            : ((width * info.canvasWidth) ~/ info.canvasHeight, height),
-        ResizeMode.stretch => (width, height),
-      };
+      try {
+        for (final WebPRawFrame frame in frames) {
+          if (frame.duration == Duration.zero) {
+            log('  Skipping frame $_frame');
+            _frame++;
+            continue;
+          }
 
-      // `image.frames` decodes each frame on first iteration and hits
-      // its per-image cache on subsequent iterations; multi-pass
-      // re-encoding (e.g. a tiered quality ladder calling this `add`
-      // several times on the same image) pays the frame decode exactly
-      // once.
-      for (final WebPFrame frame in image.frames) {
-        final Duration duration = timingsList[_frame - frameBase];
+          log('  Adding frame $_frame at $_timestamp ms');
+          _importFrame(pic, frame);
 
-        if (duration == Duration.zero) {
-          log('  Skipping frame $_frame');
+          check(
+            libwebp.WebPPictureRescale(pic, width, height),
+            'Failed to rescale WebPPicture.',
+          );
+
+          check(
+            libwebp.WebPAnimEncoderAdd(_encoder, pic, _timestamp, config.ptr),
+            'Failed to add frame $_frame to encoder.',
+            pic: pic,
+            encoder: _encoder,
+          );
+
+          _timestamp += frame.duration.inMilliseconds;
           _frame++;
-          continue;
         }
-
-        // Reset the picture to the source canvas dimensions *before*
-        // each import. `WebPPictureRescale` from the previous iteration
-        // left `pic.width/height` at the target size, so without this
-        // reset the next call sees `pic.width * 4 > rgba_stride` and
-        // libwebp returns 0 ("Failed to import RGBA data"). Only
-        // observable when the source is smaller than the encoder target
-        // — e.g. a 128×128 animated emote resized up to 512×512.
-        //
-        // We deliberately DON'T call `WebPPictureAlloc` here. The
-        // importer (`WebPPictureImportRGBA` → `ImportYUVAFromRGBA` /
-        // the ARGB path inside `picture_csp_enc.c`) allocates its
-        // internal buffer itself, matching cwebp.c/gif2webp.c usage.
-        pic.ref.width = frame.width;
-        pic.ref.height = frame.height;
-
-        log('  Adding frame $_frame at $_timestamp ms');
-
-        check(
-          libwebp.WebPPictureImportRGBA(
-            pic,
-            frame.rgba,
-            frame.width * 4,
-          ),
-          'Failed to import RGBA data.',
-        );
-
-        check(
-          libwebp.WebPPictureRescale(pic, wh.$1, wh.$2),
-          'Failed to rescale WebPPicture.',
-        );
-
-        check(
-          libwebp.WebPAnimEncoderAdd(
-            _encoder,
-            pic,
-            _timestamp,
-            config.ptr,
-          ),
-          'Failed to add frame $_frame to encoder.',
-          pic: pic,
-          encoder: _encoder,
-        );
-
-        _timestamp += duration.inMilliseconds;
-        _frame++;
+      } finally {
+        libwebp.WebPPictureFree(pic);
       }
-
-      // Free the importer's internal buffer from the last frame. The
-      // `using` arena only owns the WebPPicture struct itself.
-      libwebp.WebPPictureFree(pic);
     });
+  }
+
+  void _importFrame(Pointer<bindings.WebPPicture> pic, WebPRawFrame frame) {
+    final int w = frame.w;
+    final int h = frame.h;
+    final (int pw, int ph) = switch (resizeMode) {
+      ResizeMode.stretch => (w, h),
+      ResizeMode.fit when w * height >= h * width => (w, (w * height / width).round()),
+      ResizeMode.fit => ((h * width / height).round(), h),
+    };
+
+    if (pw == w && ph == h) {
+      _importRgba(pic, frame.rgba, w, h);
+      return;
+    }
+
+    final Pointer<Uint8> padded = calloc<Uint8>(pw * ph * 4);
+    try {
+      final Uint8List src = frame.rgba.asTypedList(w * h * 4);
+      final Uint8List dst = padded.asTypedList(pw * ph * 4);
+      final int ox = (pw - w) ~/ 2;
+      final int oy = (ph - h) ~/ 2;
+      for (var y = 0; y < h; y++) {
+        final int at = ((oy + y) * pw + ox) * 4;
+        dst.setRange(at, at + w * 4, src, y * w * 4);
+      }
+      _importRgba(pic, padded, pw, ph);
+    } finally {
+      calloc.free(padded);
+    }
+  }
+
+  static void _importRgba(Pointer<bindings.WebPPicture> pic, Pointer<Uint8> rgba, int w, int h) {
+    // The previous frame's rescale left the picture at canvas size; the importer reallocates its buffers to match.
+    pic.ref.width = w;
+    pic.ref.height = h;
+    check(
+      libwebp.WebPPictureImportRGBA(pic, rgba, w * 4),
+      'Failed to import RGBA data.',
+    );
   }
 
   Duration get duration => Duration(milliseconds: _timestamp);
@@ -203,7 +191,7 @@ class WebPAnimEncoder implements Finalizable {
     if (_disposed) {
       throw StateError('WebPAnimEncoder has been disposed.');
     }
-// add a blank frame to make sure the last frame is included
+    // add a blank frame to make sure the last frame is included
     log('Adding blank frame at $_timestamp ms');
     check(
       libwebp.WebPAnimEncoderAdd(
@@ -216,14 +204,13 @@ class WebPAnimEncoder implements Finalizable {
       encoder: _encoder,
     );
 
-    final data = WebPData(freeInnerBuffer: false);
-
-    check(
-      libwebp.WebPAnimEncoderAssemble(_encoder, data.ptr),
-      'Failed to assemble WebP.',
-      encoder: _encoder,
-    );
-
+    final data = WebPData();
+    final int ok = libwebp.WebPAnimEncoderAssemble(_encoder, data.ptr);
+    data.adoptBytes();
+    if (ok != 1) {
+      data.free();
+      check(ok, 'Failed to assemble WebP.', encoder: _encoder);
+    }
     return data;
   }
 
@@ -231,9 +218,9 @@ class WebPAnimEncoder implements Finalizable {
     if (_disposed) {
       throw StateError('WebPAnimEncoder has been disposed.');
     }
-    libwebp.WebPAnimEncoderDelete(_encoder);
-    encoderFinalizer.detach(this);
     _disposed = true;
+    encoderFinalizer.detach(this);
+    libwebp.WebPAnimEncoderDelete(_encoder);
   }
 }
 
@@ -249,70 +236,14 @@ typedef WebPRawFrame = ({
   Duration duration,
 });
 
-extension WebPAnimEncoderAddFrames on WebPAnimEncoder {
-  /// Encode a sequence of in-memory RGBA frames. Same contract as
-  /// [add] but without a [WebPImage] source, so the caller can apply
-  /// arbitrary per-frame transforms in Dart before encoding.
-  void addFrames(Iterable<WebPRawFrame> frames) {
-    if (_disposed) {
-      throw StateError('WebPAnimEncoder has been disposed.');
-    }
-    final int useArgb = (config?.lossless ?? 0) == 1 ? 1 : 0;
-
-    using((a) {
-      final Pointer<bindings.WebPPicture> pic = a<bindings.WebPPicture>();
-      check(
-        libwebp.WebPPictureInitInternal(pic, bindings.WEBP_ENCODER_ABI_VERSION),
-        'Failed to init WebPPicture.',
-      );
-      pic.ref.use_argb = useArgb;
-
-      for (final WebPRawFrame frame in frames) {
-        if (frame.duration == Duration.zero) {
-          log('  Skipping frame $_frame');
-          _frame++;
-          continue;
-        }
-
-        pic.ref.width = frame.w;
-        pic.ref.height = frame.h;
-
-        check(
-          libwebp.WebPPictureImportRGBA(pic, frame.rgba, frame.w * 4),
-          'Failed to import RGBA data.',
-        );
-
-        final (int, int) wh = switch (resizeMode) {
-          ResizeMode.fit => width > height
-              ? (width, (height * frame.h) ~/ frame.w)
-              : ((width * frame.w) ~/ frame.h, height),
-          ResizeMode.stretch => (width, height),
-        };
-        check(
-          libwebp.WebPPictureRescale(pic, wh.$1, wh.$2),
-          'Failed to rescale WebPPicture.',
-        );
-
-        check(
-          libwebp.WebPAnimEncoderAdd(_encoder, pic, _timestamp, config.ptr),
-          'Failed to add frame $_frame to encoder.',
-          pic: pic,
-          encoder: _encoder,
-        );
-
-        _timestamp += frame.duration.inMilliseconds;
-        _frame++;
-      }
-
-      libwebp.WebPPictureFree(pic);
-    });
-  }
-}
-
+/// A `WebPData` struct. It owns the struct unless created with [WebPData.view], and owns the bytes it points to only
+/// after [adoptBytes]; what it owns is released on [free] or when it becomes unreachable.
 final class WebPData implements Finalizable {
+  static final _viewOwners = Expando<WebPData>('WebPData.asTypedList');
+
   bool _disposed = false;
-  final bool freeInnerBuffer;
-  final bool freeData;
+  bool _ownsBytes = false;
+  final bool _ownsStruct;
 
   final Pointer<bindings.WebPData> ptr;
 
@@ -329,6 +260,9 @@ final class WebPData implements Finalizable {
   set bytes(Pointer<Uint8> value) {
     if (_disposed) {
       throw StateError('WebPData has been disposed.');
+    }
+    if (_ownsBytes) {
+      throw StateError('WebPData owns its bytes; they cannot be replaced.');
     }
     ptr.ref.bytes = value;
   }
@@ -347,57 +281,66 @@ final class WebPData implements Finalizable {
     if (_disposed) {
       throw StateError('WebPData has been disposed.');
     }
+    if (_ownsBytes) {
+      throw StateError('WebPData owns its bytes; their size cannot change.');
+    }
     ptr.ref.size = value;
   }
 
+  /// A view of the data. It keeps this [WebPData] reachable, but is invalid once [free] has been called.
   Uint8List get asTypedList {
-    if (_disposed) {
-      throw StateError('WebPData has been disposed.');
-    }
-    return bytes.asTypedList(size);
+    final Uint8List view = bytes.asTypedList(size);
+    _viewOwners[view] = this;
+    return view;
   }
 
-  factory WebPData({
-    bool freeInnerBuffer = false,
-  }) {
+  factory WebPData() {
     final Pointer<bindings.WebPData> ptr = calloc<bindings.WebPData>();
-
-    final wrapper = WebPData._(ptr, freeInnerBuffer: freeInnerBuffer);
-
+    final wrapper = WebPData._(ptr);
     callocFinalizer.attach(wrapper, ptr.cast(), detach: wrapper);
-    if (freeInnerBuffer) {
-      webpFreeFinalizer.attach(wrapper, ptr.ref.bytes.cast(), detach: wrapper);
-    }
-
     return wrapper;
   }
 
-  WebPData._(this.ptr, {required this.freeInnerBuffer}) : freeData = true;
-  WebPData.view(this.ptr)
-      : freeData = false,
-        freeInnerBuffer = false;
+  /// An owned copy of [bytes] in libwebp's allocator.
+  factory WebPData.copy(Uint8List bytes) {
+    final Pointer<Uint8> buf = checkAlloc(libwebp.WebPMalloc(bytes.length).cast<Uint8>());
+    buf.asTypedList(bytes.length).setAll(0, bytes);
+    return WebPData()
+      ..bytes = buf
+      ..size = bytes.length
+      ..adoptBytes();
+  }
+
+  WebPData._(this.ptr) : _ownsStruct = true;
+  WebPData.view(this.ptr) : _ownsStruct = false;
+
+  /// Takes ownership of the buffer [bytes] currently points to, which must come from libwebp's allocator
+  /// (`WebPMalloc`, or a libwebp call that hands its output to the caller).
+  @internal
+  void adoptBytes() {
+    if (_disposed) {
+      throw StateError('WebPData has been disposed.');
+    }
+    if (_ownsBytes) {
+      throw StateError('WebPData already owns its bytes.');
+    }
+    _ownsBytes = true;
+    webpFreeFinalizer.attach(this, ptr.ref.bytes.cast(), detach: this, externalSize: ptr.ref.size);
+  }
 
   void free() {
     if (_disposed) {
       throw StateError('WebPData has been disposed.');
     }
-    // Read the inner buffer pointer BEFORE freeing the struct that holds it.
-    final Pointer<Uint8> innerBytes = freeInnerBuffer ? ptr.ref.bytes : nullptr;
-
-    if (freeData) {
-      calloc.free(ptr);
-      callocFinalizer.detach(this);
-    }
-
-    if (freeInnerBuffer && innerBytes != nullptr) {
-      // The inner buffer may have been allocated by libwebp (WebPMuxAssemble,
-      // WebPAnimEncoderAssemble) or by calloc (wrapSingleFrameAsAnimated).
-      // Both use the system allocator on all supported platforms, so
-      // WebPFree (which calls the C runtime free()) is safe for both.
-      libwebp.WebPFree(innerBytes.cast());
-      webpFreeFinalizer.detach(this);
-    }
     _disposed = true;
+    if (_ownsBytes) {
+      webpFreeFinalizer.detach(this);
+      libwebp.WebPFree(ptr.ref.bytes.cast());
+    }
+    if (_ownsStruct) {
+      callocFinalizer.detach(this);
+      calloc.free(ptr);
+    }
   }
 }
 

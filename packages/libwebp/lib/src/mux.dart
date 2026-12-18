@@ -13,6 +13,9 @@ class WebPMuxer implements Finalizable {
   final Pointer<bindings.WebPMux> _mux;
   bool _disposed = false;
 
+  // The mux reads frames pushed without copyData straight from their memory until it is deleted.
+  final List<WebPMuxFrameInfo> _borrowedFrames = [];
+
   factory WebPMuxer() {
     final Pointer<bindings.WebPMux> mux = libwebp.WebPNewInternal(bindings.WEBP_MUX_ABI_VERSION);
     if (mux == nullptr) {
@@ -41,6 +44,9 @@ class WebPMuxer implements Finalizable {
     );
     if (result != bindings.WebPMuxError.WEBP_MUX_OK) {
       throw LibWebPException('Failed to push frame to WebPMux: $result');
+    }
+    if (!copyData) {
+      _borrowedFrames.add(data);
     }
   }
 
@@ -76,7 +82,7 @@ class WebPMuxer implements Finalizable {
     }
   }
 
-  void setChunk(WebpChunk chunk, {bool copyData = false}) {
+  void setChunk(WebpChunk chunk) {
     if (_disposed) {
       throw StateError('WebPMuxer already disposed.');
     }
@@ -93,7 +99,7 @@ class WebPMuxer implements Finalizable {
         _mux,
         nativeUtf8.cast(),
         webpdata,
-        copyData.c.value,
+        true.c.value,
       );
       if (result != bindings.WebPMuxError.WEBP_MUX_OK) {
         throw LibWebPException('Failed to push chunk to WebPMux: $result');
@@ -105,10 +111,12 @@ class WebPMuxer implements Finalizable {
     if (_disposed) {
       throw StateError('WebPMuxer already disposed.');
     }
-    final webp = WebPData(freeInnerBuffer: true);
+    final webp = WebPData();
     final int result = libwebp.WebPMuxAssemble(_mux, webp.ptr);
+    webp.adoptBytes();
 
     if (result != bindings.WebPMuxError.WEBP_MUX_OK) {
+      webp.free();
       throw LibWebPException('Failed to assemble WebP: $result');
     }
 
@@ -121,6 +129,7 @@ class WebPMuxer implements Finalizable {
     }
     muxFinalizer.detach(this);
     libwebp.WebPMuxDelete(_mux);
+    _borrowedFrames.clear();
     _disposed = true;
   }
 }
@@ -129,6 +138,9 @@ final class WebPMuxFrameInfo implements Finalizable {
   @internal
   final Pointer<bindings.WebPMuxFrameInfo> ptr;
   bool _disposed = false;
+  // Keeps the bitstream's buffer alive while ptr points into it.
+  // ignore: unused_field
+  WebPData? _bitstream;
 
   WebPMuxFrameInfo._() : ptr = calloc<bindings.WebPMuxFrameInfo>() {
     callocFinalizer.attach(this, ptr.cast(), detach: this);
@@ -147,7 +159,7 @@ final class WebPMuxFrameInfo implements Finalizable {
     int xOffset = 0,
     int yOffset = 0,
   }) {
-    final info = WebPMuxFrameInfo._();
+    final info = WebPMuxFrameInfo._().._bitstream = bitstream;
     final bindings.WebPData raw = bitstream.ptr.ref;
     info.ptr.ref.bitstream.bytes = raw.bytes;
     info.ptr.ref.bitstream.size = raw.size;
@@ -220,6 +232,7 @@ final class WebPMuxFrameInfo implements Finalizable {
     }
     calloc.free(ptr);
     callocFinalizer.detach(this);
+    _bitstream = null;
     _disposed = true;
   }
 }
@@ -639,14 +652,7 @@ WebPData wrapSingleFrameAsAnimated(
   pos += placeholderChunks.length;
   if (anmf2PayloadSize & 1 != 0) buf[pos++] = 0; // padding
 
-  // Copy into a calloc-owned WebPData that the caller can free normally.
-  final Pointer<Uint8> outPtr = calloc<Uint8>(totalSize);
-  outPtr.asTypedList(totalSize).setAll(0, buf);
-
-  final result = WebPData(freeInnerBuffer: true);
-  result.bytes = outPtr;
-  result.size = totalSize;
-  return result;
+  return WebPData.copy(buf);
 }
 
 sealed class WebpChunk {

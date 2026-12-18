@@ -276,7 +276,7 @@ void main() {
 
     // Wrap the synthetic input through a WebPData so the helper can
     // parse its canvas size.
-    final synthetic = _webPDataFromBytes(buf);
+    final synthetic = WebPData.copy(buf);
     try {
       final wrapped = wrapSingleFrameAsAnimated(synthetic);
       try {
@@ -326,17 +326,6 @@ Uint8List _extractBitstreamChunks(Uint8List webp) {
     pos = chunkEnd;
   }
   return out.toBytes();
-}
-
-/// Build a [WebPData] around an owned copy of [bytes] so the mux helpers
-/// can read it as if it came from libwebp.
-WebPData _webPDataFromBytes(Uint8List bytes) {
-  final data = WebPData(freeInnerBuffer: true);
-  final ptr = calloc<Uint8>(bytes.length);
-  ptr.asTypedList(bytes.length).setAll(0, bytes);
-  data.bytes = ptr;
-  data.size = bytes.length;
-  return data;
 }
 
 bool _hasChunk(Uint8List buf, String fourcc) {

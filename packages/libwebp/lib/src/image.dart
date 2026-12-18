@@ -15,9 +15,10 @@ typedef WebPDecoderFinalizable = ({Arena arena, Pointer<bindings.WebPAnimDecoder
 class WebPImage implements Finalizable {
   // Held to keep the source bytes alive while the decoder holds a
   // pointer into them (WebPAnimDecoderNewInternal doesn't copy).
-  // ignore: unused_field
   final FfiByteData _data;
+  final bool _ownsData;
   final _WebPAnimDecoder _decoder;
+  bool _disposed = false;
 
   // --- decoded-frame cache (lazy, grows monotonically) ---
   //
@@ -32,27 +33,20 @@ class WebPImage implements Finalizable {
   Pointer<Pointer<Uint8>>? _cacheFrameOut;
   Pointer<Int>? _cacheTsOut;
 
-  factory WebPImage(Uint8List data) {
-    final d = FfiByteData.fromTypedList(data);
-    return WebPImage.native(d);
+  factory WebPImage(Uint8List data) => WebPImage._(FfiByteData.fromTypedList(data), ownsData: true);
+
+  /// Decodes [data] in place. [data] must stay alive and unfreed for as long as this image is used.
+  factory WebPImage.native(FfiByteData data) => WebPImage._(data, ownsData: false);
+
+  WebPImage._(FfiByteData data, {required bool ownsData})
+      : _data = data,
+        _ownsData = ownsData,
+        _decoder = _WebPAnimDecoder(data);
+
+  WebPAnimInfo get info {
+    _checkNotDisposed();
+    return _decoder.info;
   }
-
-  factory WebPImage.native(FfiByteData data) {
-    final decoder = _WebPAnimDecoder(data);
-
-    return WebPImage._(
-      data: data,
-      decoder: decoder,
-    );
-  }
-
-  WebPImage._({
-    required FfiByteData data,
-    required _WebPAnimDecoder decoder,
-  })  : _data = data,
-        _decoder = decoder;
-
-  WebPAnimInfo get info => _decoder.info;
 
   /// Cheap, demuxer-only per-frame metadata (durations, offsets, blend
   /// modes, etc.). One-shot populated on first access.
@@ -79,7 +73,34 @@ class WebPImage implements Finalizable {
 
   Duration get averageFrameDuration => timings.value.last ~/ timings.value.length;
 
+  /// Releases the decoder and every decoded frame. Pointers previously handed out through [frames] become invalid.
+  void free() {
+    _checkNotDisposed();
+    _disposed = true;
+    _decoder.free();
+    if (_cacheBuffer case final Pointer<Uint8> buffer?) {
+      callocFinalizer.detach(this);
+      calloc.free(buffer);
+      calloc.free(_cacheFrameOut!);
+      calloc.free(_cacheTsOut!);
+      _cacheBuffer = null;
+      _cacheFrameOut = null;
+      _cacheTsOut = null;
+    }
+    _cachedRgba = null;
+    if (_ownsData) {
+      _data.free();
+    }
+  }
+
+  void _checkNotDisposed() {
+    if (_disposed) {
+      throw StateError('WebPImage already disposed.');
+    }
+  }
+
   List<WebPFrameMetadata> _readFramesMetadata() {
+    _checkNotDisposed();
     final Pointer<bindings.WebPDemuxer> demuxer = checkAlloc(
       libwebp.WebPAnimDecoderGetDemuxer(_decoder.ptr),
       'Failed to get WebPDemuxer.',
@@ -119,6 +140,7 @@ class WebPImage implements Finalizable {
   /// hold 0..i-1 (the iterator enforces this).
   @internal
   Pointer<Uint8> ensureDecodedAt(int index) {
+    _checkNotDisposed();
     final cache = _cachedRgba ??= <Pointer<Uint8>>[];
     if (index < cache.length) return cache[index];
     if (index != cache.length) {
@@ -135,7 +157,7 @@ class WebPImage implements Finalizable {
       _cacheBuffer = calloc<Uint8>(stride * info.frameCount);
       _cacheFrameOut = calloc<Pointer<Uint8>>();
       _cacheTsOut = calloc<Int>();
-      callocFinalizer.attach(this, _cacheBuffer!.cast(), detach: this);
+      callocFinalizer.attach(this, _cacheBuffer!.cast(), detach: this, externalSize: stride * info.frameCount);
       callocFinalizer.attach(this, _cacheFrameOut!.cast(), detach: this);
       callocFinalizer.attach(this, _cacheTsOut!.cast(), detach: this);
     }
@@ -187,15 +209,15 @@ final class WebPFrameMetadata {
 
 /// A frame yielded by [WebPImage.frames]. Combines the demuxer metadata
 /// with a stable RGBA pointer owned by the parent [WebPImage]; [rgba] is
-/// valid as long as the image is reachable.
-final class WebPFrame {
+/// valid as long as the image is reachable and not freed.
+final class WebPFrame implements Finalizable {
   final WebPImage _image;
 
   /// Per-frame metadata. Shared structurally with [WebPImage.framesMetadata].
   final WebPFrameMetadata metadata;
 
   /// Decoded RGBA (canvas-sized, not per-frame subregion) lazily cached
-  /// on the parent [WebPImage]. Valid until the image is garbage collected.
+  /// on the parent [WebPImage]. Valid until the image is freed or garbage collected.
   final Pointer<Uint8> rgba;
 
   int get width => _image.info.canvasWidth;
@@ -221,45 +243,45 @@ final class WebPFrame {
         libwebp.WebPPictureInitInternal(pic, bindings.WEBP_ENCODER_ABI_VERSION),
         'Failed to init WebPPicture.',
       );
-      pic.ref.use_argb = 1;
-      pic.ref.width = width;
-      pic.ref.height = height;
-
-      check(
-        libwebp.WebPPictureImportRGBA(pic, rgba, width * 4),
-        'Failed to import frame to WebPPicture.',
-      );
-
-      if (targetDimensions case final dim?) {
-        check(
-          libwebp.WebPPictureRescale(pic, dim.width, dim.height),
-          'Failed to rescale frame.',
-        );
-      }
-
-      final Pointer<bindings.WebPConfig> cfg = alloc<bindings.WebPConfig>();
-      check(
-        libwebp.WebPConfigInitInternal(
-          cfg,
-          bindings.WebPPreset.WEBP_PRESET_DEFAULT,
-          quality,
-          bindings.WEBP_ENCODER_ABI_VERSION,
-        ),
-        'Failed to init WebPConfig.',
-      );
       final Pointer<bindings.WebPMemoryWriter> writer = alloc<bindings.WebPMemoryWriter>();
-      writer.ref.mem = nullptr;
-      writer.ref.size = 0;
-      writer.ref.max_size = 0;
-      pic.ref.custom_ptr = writer.cast();
-      pic.ref.writer = webPMemoryWritePtr;
+      libwebp.WebPMemoryWriterInit(writer);
+      try {
+        pic.ref.use_argb = 1;
+        pic.ref.width = width;
+        pic.ref.height = height;
 
-      check(libwebp.WebPEncode(cfg, pic), 'Failed to encode WebP.');
-      libwebp.WebPPictureFree(pic);
+        check(
+          libwebp.WebPPictureImportRGBA(pic, rgba, width * 4),
+          'Failed to import frame to WebPPicture.',
+        );
 
-      final out = Uint8List.fromList(writer.ref.mem.asTypedList(writer.ref.size));
-      libwebp.WebPMemoryWriterClear(writer);
-      return out;
+        if (targetDimensions case final dim?) {
+          check(
+            libwebp.WebPPictureRescale(pic, dim.width, dim.height),
+            'Failed to rescale frame.',
+          );
+        }
+
+        final Pointer<bindings.WebPConfig> cfg = alloc<bindings.WebPConfig>();
+        check(
+          libwebp.WebPConfigInitInternal(
+            cfg,
+            bindings.WebPPreset.WEBP_PRESET_DEFAULT,
+            quality,
+            bindings.WEBP_ENCODER_ABI_VERSION,
+          ),
+          'Failed to init WebPConfig.',
+        );
+        pic.ref.custom_ptr = writer.cast();
+        pic.ref.writer = webPMemoryWritePtr;
+
+        check(libwebp.WebPEncode(cfg, pic), 'Failed to encode WebP.', pic: pic);
+
+        return Uint8List.fromList(writer.ref.mem.asTypedList(writer.ref.size));
+      } finally {
+        libwebp.WebPPictureFree(pic);
+        libwebp.WebPMemoryWriterClear(writer);
+      }
     });
   }
 }
@@ -322,13 +344,13 @@ class _WebPAnimDecoder implements Finalizable {
   final Pointer<bindings.WebPAnimDecoder> ptr;
   final WebPAnimDecoderOptions options;
   final WebPData webpData;
-  final bool _disposed = false;
+  bool _disposed = false;
 
   factory _WebPAnimDecoder(
     FfiByteData data, {
     WebPAnimDecoderOptions? options,
   }) {
-    final webpData = WebPData(freeInnerBuffer: false)
+    final webpData = WebPData()
       ..bytes = data.ptr
       ..size = data.size;
 
@@ -374,8 +396,9 @@ class _WebPAnimDecoder implements Finalizable {
     if (_disposed) {
       throw StateError('WebPImage already disposed');
     }
-    libwebp.WebPAnimDecoderDelete(ptr);
+    _disposed = true;
     decoderFinalizer.detach(this);
+    libwebp.WebPAnimDecoderDelete(ptr);
   }
 }
 

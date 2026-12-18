@@ -39,7 +39,7 @@ final _muxDeletePtr = bindings.addresses.WebPMuxDelete;
 final _iteratorReleasePtr = bindings.addresses.WebPDemuxReleaseIterator;
 
 abstract class TypedFinalizer<T extends NativeType> {
-  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach});
+  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach, int? externalSize});
 
   void detach<N extends Finalizable>(N obj);
 
@@ -68,11 +68,11 @@ class _TypedFinalizerImpl<T extends NativeType> implements TypedFinalizer<T> {
     : finalizer = NativeFinalizer(finalizerFn.cast());
 
   @override
-  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach}) {
+  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach, int? externalSize}) {
     if (libWebpDebug) {
       print('[$debugName] attach $obj $ptr');
     }
-    finalizer.attach(obj, ptr.cast(), detach: detach, externalSize: externalSize);
+    finalizer.attach(obj, ptr.cast(), detach: detach, externalSize: externalSize ?? this.externalSize);
   }
 
   @override
@@ -90,7 +90,7 @@ class _NoopFinalizer<T extends NativeType> implements TypedFinalizer<T> {
   const _NoopFinalizer({this.debugName});
 
   @override
-  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach}) {
+  void attach<N extends Finalizable>(N obj, Pointer<T> ptr, {N? detach, int? externalSize}) {
     if (libWebpDebug) {
       print('[noop:$debugName] attach $obj $ptr');
     }
