@@ -19,7 +19,6 @@ A new Flutter FFI plugin project.
   # `../src/*` so that the C sources can be shared among all target platforms.
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
-  s.dependency 'libwebp', '~> 1.5.0'
   s.dependency 'Flutter'
   s.platform = :ios, '12.0'
 

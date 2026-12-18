@@ -3,15 +3,15 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:libwebp/bindings.dart';
+import 'package:libwebp/bindings.dart' as webp;
 import 'package:libwebp_platform_ffi_darwin/bindings/coregraphics.dart' as cg;
 import 'package:libwebp_platform_ffi_darwin/bindings/coreimage.dart' as ci;
-import 'package:libwebp_platform_ffi_darwin/bindings/libwebp.dart';
 import 'package:objective_c/objective_c.dart';
 
 typedef Dimensions = ({int width, int height});
 
 final _dylib = DynamicLibrary.process();
-final _webpBindings = WebPBindings(_dylib);
 final _coregraphicsBindings = cg.CoreGraphicsBindings(_dylib);
 final _coreimageBindings = ci.CoreImageBindings(_dylib);
 
@@ -21,7 +21,7 @@ class ResizeWebp {
       final width = a<Int>();
       final height = a<Int>();
 
-      final out = _webpBindings.WebPDecodeRGBA(imagedata, size, width, height);
+      final out = webp.WebPDecodeRGBA(imagedata, size, width, height);
       if (out == nullptr) {
         throw Exception('Failed to decode WebP image');
       }
@@ -36,7 +36,7 @@ class ResizeWebp {
       final height = dimensions.height;
       final bufferPtr = a<Pointer<Uint8>>();
 
-      final size = _webpBindings.WebPEncodeRGBA(data, width, height, 4 * width, quality, bufferPtr);
+      final size = webp.WebPEncodeRGBA(data, width, height, 4 * width, quality, bufferPtr);
       if (size == 0) {
         throw Exception('Failed to encode WebP image');
       }
@@ -157,15 +157,15 @@ class ResizeWebp {
   }) {
     return using((a) {
       final data = WebPDataWrapper.from(bytes, allocator: a);
-      final demux = _webpBindings.WebPDemuxInternal(
+      final demux = webp.WebPDemuxInternal(
         data.webPDataPtr,
-        WebPDemuxState.WEBP_DEMUX_PARSING_HEADER.value,
+        WebPDemuxState.WEBP_DEMUX_PARSING_HEADER,
         nullptr,
-        _webpBindings.WebPGetDecoderVersion(),
+        webp.WebPGetDecoderVersion(),
       ).check('WebPDemux');
-      final mux = _webpBindings.WebPNewInternal(_webpBindings.WebPGetDecoderVersion()).check('WebPMux');
-      final width = _webpBindings.WebPDemuxGetI(demux, WebPFormatFeature.WEBP_FF_CANVAS_WIDTH);
-      final height = _webpBindings.WebPDemuxGetI(demux, WebPFormatFeature.WEBP_FF_CANVAS_HEIGHT);
+      final mux = webp.WebPNewInternal(webp.WebPGetDecoderVersion()).check('WebPMux');
+      final width = webp.WebPDemuxGetI(demux, WebPFormatFeature.WEBP_FF_CANVAS_WIDTH);
+      final height = webp.WebPDemuxGetI(demux, WebPFormatFeature.WEBP_FF_CANVAS_HEIGHT);
 
       final widthPtr = a<Int>()..value = width;
       final heightPtr = a<Int>()..value = height;
@@ -174,15 +174,10 @@ class ResizeWebp {
       final output = a<Pointer<Uint8>>();
       final bitstream = a<WebPData>();
 
-      if (_webpBindings.WebPDemuxGetFrame(demux, 1, iter).asBool) {
+      if (webp.WebPDemuxGetFrame(demux, 1, iter).asBool) {
         do {
           final frame = iter.ref.fragment;
-          final decoded = _webpBindings.WebPDecodeRGBA(
-            frame.bytes,
-            frame.size,
-            widthPtr,
-            heightPtr,
-          ).check('Decoded RGBA frame');
+          final decoded = webp.WebPDecodeRGBA(frame.bytes, frame.size, widthPtr, heightPtr).check('Decoded RGBA frame');
 
           final resized = _resizeFrame(
             decoded,
@@ -190,9 +185,9 @@ class ResizeWebp {
             dimensions: (width: width, height: height),
             targetDimensions: targetDimensions,
           );
-          _webpBindings.WebPFree(decoded.cast());
+          webp.WebPFree(decoded.cast());
 
-          final size = _webpBindings.WebPEncodeRGBA(
+          final size = webp.WebPEncodeRGBA(
             _coregraphicsBindings.CFDataGetBytePtr(resized).cast(),
             targetDimensions.width,
             targetDimensions.height,
@@ -211,21 +206,21 @@ class ResizeWebp {
                 ..ref.duration = iter.ref.duration
                 ..ref.x_offset = iter.ref.x_offset
                 ..ref.y_offset = iter.ref.y_offset
-                ..ref.dispose_methodAsInt = iter.ref.dispose_methodAsInt
-                ..ref.blend_methodAsInt = iter.ref.blend_methodAsInt;
+                ..ref.dispose_method = iter.ref.dispose_method
+                ..ref.blend_method = iter.ref.blend_method;
 
-          _webpBindings.WebPMuxPushFrame(mux, frameInfo, true.asInt).check('WebPMuxPushFrame');
-          _webpBindings.WebPFree(output.value.cast());
-        } while (_webpBindings.WebPDemuxNextFrame(iter).asBool);
-        _webpBindings.WebPDemuxReleaseIterator(iter);
+          _checkMux(webp.WebPMuxPushFrame(mux, frameInfo, true.asInt), 'WebPMuxPushFrame');
+          webp.WebPFree(output.value.cast());
+        } while (webp.WebPDemuxNextFrame(iter).asBool);
+        webp.WebPDemuxReleaseIterator(iter);
       } else {
         throw Exception('Failed to get frame from WebP image');
       }
       //! We use calloc here to make sure it stays alive until we explicitly free it
       final outputWebPData = calloc<WebPData>();
-      _webpBindings.WebPMuxAssemble(mux, outputWebPData).check('WebPMuxAssemble');
-      _webpBindings.WebPMuxDelete(mux);
-      _webpBindings.WebPDemuxDelete(demux);
+      _checkMux(webp.WebPMuxAssemble(mux, outputWebPData), 'WebPMuxAssemble');
+      webp.WebPMuxDelete(mux);
+      webp.WebPDemuxDelete(demux);
 
       return WebPDataWrapper.innerOwnedByWebP(outputWebPData, allocator: calloc);
     });
@@ -364,7 +359,7 @@ class WebPDataWrapper implements Finalizable {
   }
 }
 
-final _webPFreePtr = _dylib.lookup<NativeFunction<Void Function(Pointer<Void>)>>('WebPFree');
+final _webPFreePtr = addresses.WebPFree;
 
 class WebPDecodedRGBAFrame implements Finalizable {
   static final _finalizer = NativeFinalizer(_webPFreePtr);
@@ -414,19 +409,17 @@ extension PtrExt<T extends NativeType> on Pointer<T> {
   }
 }
 
-extension WebpMuxErrorExt on WebPMuxError {
-  String get name => switch (this) {
-    WebPMuxError.WEBP_MUX_OK => 'WEBP_MUX_OK',
-    WebPMuxError.WEBP_MUX_INVALID_ARGUMENT => 'WEBP_MUX_INVALID_ARGUMENT',
-    WebPMuxError.WEBP_MUX_MEMORY_ERROR => 'WEBP_MUX_MEMORY_ERROR',
-    WebPMuxError.WEBP_MUX_NOT_FOUND => 'WEBP_MUX_NOT_FOUND',
-    WebPMuxError.WEBP_MUX_BAD_DATA => 'WEBP_MUX_BAD_DATA',
-    WebPMuxError.WEBP_MUX_NOT_ENOUGH_DATA => 'WEBP_MUX_NOT_ENOUGH_DATA',
-  };
-  void check([String? context]) {
-    if (this != WebPMuxError.WEBP_MUX_OK) {
-      throw Exception("Encountered error: $name${context != null ? ' in $context' : ''}");
-    }
+void _checkMux(int error, String context) {
+  if (error != WebPMuxError.WEBP_MUX_OK) {
+    final name = switch (error) {
+      WebPMuxError.WEBP_MUX_INVALID_ARGUMENT => 'WEBP_MUX_INVALID_ARGUMENT',
+      WebPMuxError.WEBP_MUX_MEMORY_ERROR => 'WEBP_MUX_MEMORY_ERROR',
+      WebPMuxError.WEBP_MUX_NOT_FOUND => 'WEBP_MUX_NOT_FOUND',
+      WebPMuxError.WEBP_MUX_BAD_DATA => 'WEBP_MUX_BAD_DATA',
+      WebPMuxError.WEBP_MUX_NOT_ENOUGH_DATA => 'WEBP_MUX_NOT_ENOUGH_DATA',
+      _ => 'WebPMuxError($error)',
+    };
+    throw Exception('Encountered error: $name in $context');
   }
 }
 
