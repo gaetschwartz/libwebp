@@ -5,6 +5,3 @@ environment:
 
 dev_dependencies:
   melos: ^6.0.0
-
-libwebp:
-  version: 1.5.0
