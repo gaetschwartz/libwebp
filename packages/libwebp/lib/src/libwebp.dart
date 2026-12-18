@@ -1,105 +1,13 @@
 import 'dart:ffi';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:libwebp/src/libwebp_generated_bindings.dart' as bindings;
+import 'package:libwebp/src/libwebp_generated_bindings.dart' as libwebp;
 import 'package:libwebp/src/utils.dart';
 import 'package:logging/logging.dart';
 
-bool get isTest => Platform.environment['FLUTTER_TEST'] == 'true';
-
-const _libName = 'libwebp_flutter_libs';
-
-enum OperatingSystem {
-  android,
-  fuchsia,
-  ios,
-  linux,
-  macos,
-  windows,
-  unknown,
-  ;
-
-  static OperatingSystem get current {
-    final String os = Platform.operatingSystem;
-    return switch (os) {
-      'android' => OperatingSystem.android,
-      'fuchsia' => OperatingSystem.fuchsia,
-      'ios' => OperatingSystem.ios,
-      'linux' => OperatingSystem.linux,
-      'macos' => OperatingSystem.macos,
-      'windows' => OperatingSystem.windows,
-      _ => OperatingSystem.unknown,
-    };
-  }
-}
-
-const _macosReleaseDir = 'build/macos/Build/Products/Release';
-
-/// Opens the libwebp build produced by `flutter build macos` when running under `flutter test`.
-///
-/// Tries the CocoaPods layout first, then the Swift Package Manager one, whose dynamic framework links against a
-/// sibling `FlutterFramework*_PackageProduct` framework that has to be loaded before it.
-DynamicLibrary _openMacosTestLib() {
-  const cocoapods = '$_macosReleaseDir/libwebp/libwebp.framework/libwebp';
-  if (File(cocoapods).existsSync()) {
-    return DynamicLibrary.open(cocoapods);
-  }
-
-  const spmDir = '$_macosReleaseDir/PackageFrameworks';
-  const spmLib = '$spmDir/libwebp-flutter-libs.framework/libwebp-flutter-libs';
-  if (File(spmLib).existsSync()) {
-    for (final entity in Directory(spmDir).listSync().whereType<Directory>()) {
-      final name = entity.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
-      if (name.startsWith('FlutterFramework') && name.endsWith('.framework')) {
-        DynamicLibrary.open('${entity.path}/${name.substring(0, name.length - '.framework'.length)}');
-      }
-    }
-    return DynamicLibrary.open(spmLib);
-  }
-
-  throw StateError('No macOS libwebp build found under $_macosReleaseDir. Run `flutter build macos` first.');
-}
-
-DynamicLibrary _openLib() {
-  switch (OperatingSystem.current) {
-    case OperatingSystem.android:
-      return DynamicLibrary.open('$_libName.so');
-    case OperatingSystem.linux:
-      return DynamicLibrary.open('$_libName.so');
-    case OperatingSystem.ios:
-      // Works for both CocoaPods (framework loaded at startup into the process)
-      // and SPM (libwebp symbols statically linked into the Runner binary).
-      return DynamicLibrary.process();
-    case OperatingSystem.macos:
-      if (isTest) {
-        return _openMacosTestLib();
-      }
-
-      // Works for both CocoaPods (libwebp.framework loaded at startup into the
-      // process) and SPM (libwebp symbols statically linked into the Runner binary).
-      return DynamicLibrary.process();
-    case OperatingSystem.windows:
-      DynamicLibrary.open('libsharpyuv.dll');
-      DynamicLibrary.open('libwebpdemux.dll');
-      DynamicLibrary.open('libwebpmux.dll');
-      DynamicLibrary.open('libwebpdecoder.dll');
-      DynamicLibrary.open('libwebp.dll');
-      return DynamicLibrary.process();
-    case OperatingSystem.fuchsia:
-      throw UnsupportedError('Fuchsia is not supported.');
-    case OperatingSystem.unknown:
-      throw UnsupportedError('Unknown platform: ${Platform.operatingSystem}');
-  }
-}
-
-final rawBindings = _openLib();
-
-final webPMemoryWritePtr = rawBindings.lookup<NativeFunction<bindings.NativeWebPMemoryWrite>>('WebPMemoryWrite');
-
-/// The bindings to the native WebP library.
-final libwebp = bindings.LibwebpFlutterLibsBindings(rawBindings);
+final Pointer<NativeFunction<bindings.NativeWebPMemoryWrite>> webPMemoryWritePtr = bindings.addresses.WebPMemoryWrite;
 
 class LibWebPVersions {
   final LibWebPFrameworkInfo decoder;
@@ -107,12 +15,7 @@ class LibWebPVersions {
   final LibWebPFrameworkInfo mux;
   final LibWebPFrameworkInfo demux;
 
-  LibWebPVersions._({
-    required this.decoder,
-    required this.encoder,
-    required this.mux,
-    required this.demux,
-  });
+  LibWebPVersions._({required this.decoder, required this.encoder, required this.mux, required this.demux});
 
   factory LibWebPVersions.fromNative() {
     return LibWebPVersions._(
@@ -146,11 +49,7 @@ class Version {
   const Version(this.major, this.minor, this.patch);
 
   factory Version.fromInt(int version) {
-    return Version(
-      version >> 16,
-      (version >> 8) & 0xff,
-      version & 0xff,
-    );
+    return Version(version >> 16, (version >> 8) & 0xff, version & 0xff);
   }
 
   @override
@@ -193,27 +92,14 @@ class LibWebPFrameworkMissing extends LibWebPFrameworkInfo implements Exception 
   });
 }
 
-enum BoxFit {
-  fill,
-  contain,
-}
+enum BoxFit { fill, contain }
 
-Uint8List resizeWebp(
-  Uint8List input,
-  ({int width, int height}) targetDimensions, {
-  BoxFit fit = BoxFit.fill,
-}) =>
+Uint8List resizeWebp(Uint8List input, ({int width, int height}) targetDimensions, {BoxFit fit = BoxFit.fill}) =>
     using((alloc) {
       final data = FfiByteData.fromTypedList(input);
       final ({int height, int width}) curr = getWebpDimensions(data);
 
-      final Uint8List outData = _resizeWebp(
-        alloc,
-        curr,
-        targetDimensions,
-        data,
-        fit: fit,
-      );
+      final Uint8List outData = _resizeWebp(alloc, curr, targetDimensions, data, fit: fit);
 
       return outData;
     });
@@ -235,12 +121,7 @@ Uint8List _resizeWebp(
 
   final Pointer<bindings.WebPConfig> cfg = alloc<bindings.WebPConfig>();
   check(
-    libwebp.WebPConfigInitInternal(
-      cfg,
-      bindings.WebPPreset.WEBP_PRESET_DEFAULT,
-      75,
-      bindings.WEBP_ENCODER_ABI_VERSION,
-    ),
+    libwebp.WebPConfigInitInternal(cfg, bindings.WebPPreset.WEBP_PRESET_DEFAULT, 75, bindings.WEBP_ENCODER_ABI_VERSION),
     'Failed to init WebPConfig.',
   );
   cfg.ref.thread_level = 1;
@@ -261,47 +142,27 @@ Rescaling WebP:
   final Pointer<Pointer<Uint8>> buf = alloc<Pointer<Uint8>>();
   for (var i = 0; i < info.ref.frame_count; i++) {
     // print('frame $i');
-    check(
-      libwebp.WebPAnimDecoderGetNext(animDecoder, buf, timestamp),
-      'Failed to get next frame.',
-    );
+    check(libwebp.WebPAnimDecoderGetNext(animDecoder, buf, timestamp), 'Failed to get next frame.');
 
     final Pointer<bindings.WebPPicture> frame = alloc<bindings.WebPPicture>();
-    check(
-      libwebp.WebPPictureInitInternal(frame, bindings.WEBP_ENCODER_ABI_VERSION),
-      'Failed to init WebPPicture.',
-    );
+    check(libwebp.WebPPictureInitInternal(frame, bindings.WEBP_ENCODER_ABI_VERSION), 'Failed to init WebPPicture.');
     frame.ref.use_argb = 1; // use ARGB
     frame.ref.width = curr.width;
     frame.ref.height = curr.height;
-    check(
-      libwebp.WebPPictureAlloc(frame),
-      'Failed to allocate WebPPicture.',
-    );
-    check(
-      libwebp.WebPPictureImportRGBA(frame, buf.value, curr.width * 4),
-      'Failed to import frame $i to WebPPicture.',
-    );
+    check(libwebp.WebPPictureAlloc(frame), 'Failed to allocate WebPPicture.');
+    check(libwebp.WebPPictureImportRGBA(frame, buf.value, curr.width * 4), 'Failed to import frame $i to WebPPicture.');
 
     check(
-      libwebp.WebPPictureRescale(
-        frame,
-        targetDimensions.width,
-        targetDimensions.height,
-      ),
+      libwebp.WebPPictureRescale(frame, targetDimensions.width, targetDimensions.height),
       'Failed to rescale frame $i.',
     );
 
-    final int added = libwebp.WebPAnimEncoderAdd(
-      encoder,
-      frame,
-      timestamp.value,
-      cfg,
-    );
+    final int added = libwebp.WebPAnimEncoderAdd(encoder, frame, timestamp.value, cfg);
     if (added == 0) {
       final str = libwebp.WebPAnimEncoderGetError(encoder) as Pointer<Utf8>;
       throw LibWebPException(
-          'Failed to add frame $i to encoder. (${Vp8StatusCode.fromInt(frame.ref.error_code)}, ${str.toDartString()})');
+        'Failed to add frame $i to encoder. (${Vp8StatusCode.fromInt(frame.ref.error_code)}, ${str.toDartString()})',
+      );
     }
 
     libwebp.WebPPictureFree(frame);
@@ -334,11 +195,9 @@ Pointer<bindings.WebPAnimDecoder> _animDecoder(Allocator a, FfiByteData data) {
   libwebp.WebPAnimDecoderOptionsInitInternal(opt, bindings.WEBP_DEMUX_ABI_VERSION);
   opt.ref.color_mode = bindings.WEBP_CSP_MODE.MODE_RGBA;
 
-  final Pointer<bindings.WebPAnimDecoder> decoder = checkAlloc(libwebp.WebPAnimDecoderNewInternal(
-    webpData,
-    opt,
-    bindings.WEBP_DEMUX_ABI_VERSION,
-  ));
+  final Pointer<bindings.WebPAnimDecoder> decoder = checkAlloc(
+    libwebp.WebPAnimDecoderNewInternal(webpData, opt, bindings.WEBP_DEMUX_ABI_VERSION),
+  );
 
   return decoder;
 }

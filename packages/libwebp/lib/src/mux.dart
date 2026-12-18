@@ -4,8 +4,8 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:libwebp/libwebp.dart';
 import 'package:libwebp/src/finalizers.dart';
-import 'package:libwebp/src/libwebp.dart';
 import 'package:libwebp/src/libwebp_generated_bindings.dart' as bindings;
+import 'package:libwebp/src/libwebp_generated_bindings.dart' as libwebp;
 import 'package:libwebp/src/utils.dart';
 import 'package:meta/meta.dart';
 

@@ -5,8 +5,8 @@ import 'package:collection/collection.dart';
 import 'package:ffi/ffi.dart';
 import 'package:libwebp/libwebp.dart';
 import 'package:libwebp/src/finalizers.dart';
-import 'package:libwebp/src/libwebp.dart';
 import 'package:libwebp/src/libwebp_generated_bindings.dart' as bindings;
+import 'package:libwebp/src/libwebp_generated_bindings.dart' as libwebp;
 import 'package:libwebp/src/utils.dart';
 import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
@@ -26,9 +26,7 @@ enum ResizeMode {
 
 class WebPAnimEncoder implements Finalizable {
   static final _logger = Logger('WebPAnimEncoder');
-  static final webPAnimEncoderDeletePtr = rawBindings.lookup<NativeFunction<bindings.NativeWebPAnimEncoderDelete>>(
-    'WebPAnimEncoderDelete',
-  );
+  static final webPAnimEncoderDeletePtr = bindings.addresses.WebPAnimEncoderDelete;
 
   final Pointer<bindings.WebPAnimEncoder> _encoder;
   final WebPConfig? config;
