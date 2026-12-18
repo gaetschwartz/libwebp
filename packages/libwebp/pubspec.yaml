@@ -1,6 +1,6 @@
 name: libwebp
 description: "A Dart wrapper for libwebp"
-version: 0.0.1
+version: 0.1.0
 
 environment:
   sdk: ^3.10.0
